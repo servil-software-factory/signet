@@ -1,0 +1,87 @@
+
+# cargo-vet config file
+
+[cargo-vet]
+version = "0.10"
+
+[imports.bytecode-alliance]
+url = "https://raw.githubusercontent.com/bytecodealliance/wasmtime/main/supply-chain/audits.toml"
+
+[imports.bytecode-alliance.criteria-map]
+safe-to-deploy = "agent-safe-to-deploy"
+safe-to-run = "agent-safe-to-run"
+
+[imports.embark-studios]
+url = "https://raw.githubusercontent.com/EmbarkStudios/rust-ecosystem/main/audits.toml"
+
+[imports.embark-studios.criteria-map]
+safe-to-deploy = "agent-safe-to-deploy"
+safe-to-run = "agent-safe-to-run"
+
+[imports.google]
+url = "https://raw.githubusercontent.com/google/supply-chain/main/audits.toml"
+
+[imports.google.criteria-map]
+safe-to-deploy = "agent-safe-to-deploy"
+safe-to-run = "agent-safe-to-run"
+
+[imports.isrg]
+url = "https://raw.githubusercontent.com/divviup/libprio-rs/main/supply-chain/audits.toml"
+
+[imports.isrg.criteria-map]
+safe-to-deploy = "agent-safe-to-deploy"
+safe-to-run = "agent-safe-to-run"
+
+[imports.mozilla]
+url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
+
+[imports.mozilla.criteria-map]
+safe-to-deploy = "agent-safe-to-deploy"
+safe-to-run = "agent-safe-to-run"
+
+[imports.zcash]
+url = "https://raw.githubusercontent.com/zcash/rust-ecosystem/main/supply-chain/audits.toml"
+
+[imports.zcash.criteria-map]
+safe-to-deploy = "agent-safe-to-deploy"
+safe-to-run = "agent-safe-to-run"
+
+[policy.signet]
+criteria = "agent-safe-to-deploy"
+dev-criteria = "agent-safe-to-run"
+
+[policy.signet-verify]
+criteria = "agent-safe-to-deploy"
+dev-criteria = "agent-safe-to-run"
+
+[[exemptions.blake3]]
+version = "1.8.7"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.blake3-servil-core]]
+version = "0.11.0+2c43b150bd18c89b6c08a133446c51a3fe6981bc"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.blake3-servil-version]]
+version = "0.11.0+2c43b150bd18c89b6c08a133446c51a3fe6981bc"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.cc]]
+version = "1.11.3"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.find-msvc-tools]]
+version = "0.1.0"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.getrandom]]
+version = "0.2.2"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.libc]]
+version = "0.2.191"
+criteria = "agent-safe-to-deploy"
+
+[[exemptions.r-efi]]
+version = "5.2.0"
+criteria = "agent-safe-to-deploy"

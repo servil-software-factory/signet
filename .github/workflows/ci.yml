@@ -24,22 +24,19 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
-      - name: Install cargo-nextest (SHA-256 verified)
-        run: |
-          set -euo pipefail
-          URL="https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz"
-          EXPECTED="d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a"
-          curl -fsSL "$URL" -o /tmp/nextest.tar.gz
-          echo "$EXPECTED  /tmp/nextest.tar.gz" | sha256sum -c -
-          mkdir -p "$HOME/.cargo/bin"
-          tar xzf /tmp/nextest.tar.gz -C "$HOME/.cargo/bin"
-          rm /tmp/nextest.tar.gz
-          cargo nextest --version
+      - name: Install CI tools (SHA-256 + BLAKE3 verified)
+        run: sh tools/ci-tools.sh nextest cargo-deny cargo-vet
 
       - name: Run full landing gate (tools/land.py)
         run: |
           node --version
           python3 tools/land.py --skip-clean-check
+
+      - name: Run dependency policy, controls, and unit tests
+        run: |
+          python3 tools/dependency_policy.py
+          python3 tools/dependency_policy.py controls
+          python3 tools/test_dependency_policy.py
 
       - name: Run causal RED->GREEN check on pull requests
         if: github.event_name == 'pull_request'
