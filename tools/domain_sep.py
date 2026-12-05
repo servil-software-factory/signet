@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static and dynamic domain-separation & tweak-uniqueness check for Signet (BLINCS-48-X)."""
+"""Static and dynamic domain-separation & prefix-uniqueness check for Signet BLINCS-144 (PID = 0x59)."""
 
 import os
 import re
@@ -8,19 +8,25 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.join(ROOT, "src")
 
-SECRET_KINDS = {"ChainSecret"}
-PUBLIC_KINDS = {"Chain", "OneTimeKey", "Node", "OneTimeMsg", "Message", "FewSelect"}
-ALL_KINDS = SECRET_KINDS | PUBLIC_KINDS
+SECRET_TAGS = {"PrfPair", "PrfKey", "KdfSalt"}
+VERIFY_KV_TAGS = {"KdfMsg", "HSubset"}
+PUBLIC_TREE_TAGS = {"ForsLeaf", "ChainStep", "WotsOtkNode", "Node", "HCommitNode"}
+PUBLIC_VK_TAGS = {"KdfVk"}
+PUBLIC_P_TAGS = PUBLIC_TREE_TAGS | PUBLIC_VK_TAGS
+ALL_TAGS = SECRET_TAGS | VERIFY_KV_TAGS | PUBLIC_P_TAGS
 
-# Mapping between Rust TweakKind CamelCase variant names and SPEC.md SCREAMING_SNAKE names.
-KIND_TO_SPEC = {
-    "ChainSecret": "CHAIN_SECRET",
-    "Chain": "CHAIN",
-    "OneTimeKey": "ONE_TIME_KEY",
+TAG_TO_SPEC = {
+    "PrfPair": "PRF_PAIR",
+    "PrfKey": "PRF_KEY",
+    "KdfSalt": "KDF_SALT",
+    "KdfMsg": "KDF_MSG",
+    "HSubset": "H_SUBSET",
+    "ForsLeaf": "FORS_LEAF",
+    "ChainStep": "CHAIN_STEP",
+    "WotsOtkNode": "WOTS_OTK_NODE",
     "Node": "NODE",
-    "OneTimeMsg": "ONE_TIME_MSG",
-    "Message": "MESSAGE",
-    "FewSelect": "FEW_SELECT",
+    "HCommitNode": "H_COMMIT_NODE",
+    "KdfVk": "KDF_VK",
 }
 
 
@@ -65,20 +71,28 @@ def parse_spec_contexts(spec_text):
     return out, errs
 
 
-def parse_spec_tweaks(spec_text):
-    """Parse exact tag -> (SPEC_NAME, key_role) table from SPEC.md Tweaks, rejecting duplicate rows."""
-    m = re.search(r"## (?:\d+\.\s+)?Tweaks(.*?)(?=\n## |\Z)", spec_text, re.S)
+def parse_spec_domains(spec_text):
+    """Parse exact hex tag -> (SPEC_NAME, key_role) table from SPEC.md Keyed BLAKE3 Domains."""
+    m = re.search(r"## (?:\d+\.\s+)?Keyed BLAKE3 Domains(.*?)(?=\n## |\Z)", spec_text, re.S)
     if not m:
-        return None, ["Tweaks table not found in SPEC.md"]
-    rows = re.findall(r"^\|\s*(\d+)\s*\|\s*`([A-Z0-9_]+)`\s*\|\s*`(K_sec|K_pub)`\s*\|", m.group(1), re.M)
+        return None, ["Keyed BLAKE3 Domains table not found in SPEC.md"]
+    rows = re.findall(r"^\|\s*`(S|K_v|P)`\s*\|\s*`0x([0-9A-Fa-f]{2})\s+([A-Z0-9_]+)`\s*\|", m.group(1), re.M)
     out = {}
     errs = []
-    for tag_s, name, role in rows:
-        tag = int(tag_s)
+    for role, tag_hex, name in rows:
+        tag = int(tag_hex, 16)
         if tag in out:
-            errs.append(f"duplicate SPEC.md tweak tag {tag}")
+            errs.append(f"duplicate SPEC.md domain tag 0x{tag:02x}")
         out[tag] = (name, role)
     return out, errs
+
+
+def tag_role(name):
+    if name in SECRET_TAGS:
+        return "S"
+    if name in VERIFY_KV_TAGS:
+        return "K_v"
+    return "P"
 
 
 def check_static(params_src, spec_text, shipped_sources, verify_src=None):
@@ -86,8 +100,8 @@ def check_static(params_src, spec_text, shipped_sources, verify_src=None):
 
     # 1. Exact 1-to-1 CTX_* name -> value equality between src/params.rs and SPEC.md table.
     ctxs = re.findall(r'const\s+CTX_([A-Z0-9_]+)\s*:\s*&str\s*=\s*"([^"]+)";', params_src)
-    if len(ctxs) != 11:
-        errors.append(f"expected 11 CTX_* constants in src/params.rs, found {len(ctxs)}")
+    if len(ctxs) != 8:
+        errors.append(f"expected 8 CTX_* constants in src/params.rs, found {len(ctxs)}")
     rust_ctx_map = {}
     seen_vals = {}
     for name, val in ctxs:
@@ -101,93 +115,95 @@ def check_static(params_src, spec_text, shipped_sources, verify_src=None):
     if spec_ctx_map is not None and rust_ctx_map != spec_ctx_map:
         errors.append(f"src/params.rs CTX_* map != SPEC.md table (rust={sorted(rust_ctx_map.items())}, spec={sorted(spec_ctx_map.items())})")
 
-    # 2. Exact 1-to-1 TweakKind tag -> name and key-role match between src/params.rs and SPEC.md table.
-    m = re.search(r"enum\s+TweakKind\s*\{([^}]+)\}", params_src, re.S)
+    # 2. Exact 1-to-1 DomainTag tag -> (SPEC_NAME, key_role) match between src/params.rs and SPEC.md table.
+    m = re.search(r"enum\s+DomainTag\s*\{([^}]+)\}", params_src, re.S)
     if not m:
-        errors.append("enum TweakKind not found in src/params.rs")
+        errors.append("enum DomainTag not found in src/params.rs")
         return errors
-    kinds = re.findall(r"([A-Za-z0-9_]+)\s*=\s*(\d+)", m.group(1))
+    kinds = re.findall(r"([A-Za-z0-9_]+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)", m.group(1))
     kind_names = {k for k, _ in kinds}
-    if kind_names != ALL_KINDS:
-        errors.append(f"TweakKind variants {sorted(kind_names)} != expected {sorted(ALL_KINDS)}")
+    if kind_names != ALL_TAGS:
+        errors.append(f"DomainTag variants {sorted(kind_names)} != expected {sorted(ALL_TAGS)}")
 
-    rust_tweak_map = {}
+    rust_domain_map = {}
     for name, raw_tag in kinds:
-        tag = int(raw_tag)
-        if not (1 <= tag <= 8):
-            errors.append(f"TweakKind::{name} tag {tag} outside 1..=8")
-        if tag in rust_tweak_map:
-            errors.append(f"duplicate TweakKind tag {tag} for {name} and {rust_tweak_map[tag]}")
-        role = "K_sec" if name in SECRET_KINDS else "K_pub"
-        rust_tweak_map[tag] = (KIND_TO_SPEC.get(name, name), role)
+        tag = int(raw_tag, 0)
+        if not (1 <= tag <= 11):
+            errors.append(f"DomainTag::{name} tag 0x{tag:02x} outside 0x01..=0x0B")
+        if tag in rust_domain_map:
+            errors.append(f"duplicate DomainTag tag 0x{tag:02x} for {name} and {rust_domain_map[tag]}")
+        rust_domain_map[tag] = (TAG_TO_SPEC.get(name, name), tag_role(name))
 
-    spec_tweak_map, spec_tweak_errs = parse_spec_tweaks(spec_text)
-    errors.extend(spec_tweak_errs)
-    if spec_tweak_map is not None and rust_tweak_map != spec_tweak_map:
-        errors.append(f"src/params.rs TweakKind table != SPEC.md table (rust={rust_tweak_map}, spec={spec_tweak_map})")
+    spec_domain_map, spec_domain_errs = parse_spec_domains(spec_text)
+    errors.extend(spec_domain_errs)
+    if spec_domain_map is not None and rust_domain_map != spec_domain_map:
+        errors.append(f"src/params.rs DomainTag table != SPEC.md table (rust={rust_domain_map}, spec={spec_domain_map})")
 
-    # 2b. Verify standalone #![no_std] signet-verify matches SPEC.md public contexts and tweak tags.
-    if verify_src is not None and spec_ctx_map is not None and spec_tweak_map is not None:
+    # 2b. Verify standalone #![no_std] signet-verify matches SPEC.md verifier context and non-secret domain tags.
+    if verify_src is not None and spec_ctx_map is not None and spec_domain_map is not None:
         v_ctxs = dict(re.findall(r'const\s+CTX_([A-Z0-9_]+)\s*:\s*&str\s*=\s*"([^"]+)";', verify_src))
-        want_v_ctxs = {k: spec_ctx_map[k] for k in ("PUBLIC_HASH", "CONTENT")}
+        want_v_ctxs = {"CTX32": spec_ctx_map["CTX32"]}
         if v_ctxs != want_v_ctxs:
             errors.append(f"signet-verify CTX_* {v_ctxs} != expected {want_v_ctxs}")
-        vm = re.search(r"enum\s+TweakKind\s*\{([^}]+)\}", verify_src, re.S)
+        vm = re.search(r"enum\s+DomainTag\s*\{([^}]+)\}", verify_src, re.S)
         if not vm:
-            errors.append("enum TweakKind not found in crates/signet-verify/src/lib.rs")
+            errors.append("enum DomainTag not found in crates/signet-verify/src/lib.rs")
         else:
-            v_tweaks = {int(t): (KIND_TO_SPEC.get(n, n), "K_pub") for n, t in re.findall(r"([A-Za-z0-9_]+)\s*=\s*(\d+)", vm.group(1))}
-            want_v_tweaks = {t: v for t, v in spec_tweak_map.items() if v[1] == "K_pub"}
-            if v_tweaks != want_v_tweaks:
-                errors.append(f"signet-verify TweakKind {v_tweaks} != expected {want_v_tweaks}")
+            v_domains = {
+                int(t, 0): (TAG_TO_SPEC.get(n, n), tag_role(n))
+                for n, t in re.findall(r"([A-Za-z0-9_]+)\s*=\s*(0x[0-9A-Fa-f]+|\d+)", vm.group(1))
+            }
+            want_v_domains = {t: v for t, v in spec_domain_map.items() if v[1] != "S"}
+            if v_domains != want_v_domains:
+                errors.append(f"signet-verify DomainTag {v_domains} != expected {want_v_domains}")
 
-    # 3. Structural key-role boundary: SecretKey never exports a raw TreeHasher, and secret tweak
-    # kinds (ChainSecret) may appear ONLY inside src/params.rs (SecretKey methods),
-    # while public tweak kinds appear only in algorithm modules outside SecretKey.
+    # 3. Structural key-role boundary: SecretKey never exports a raw TreeHasher or key, and secret domain tags
+    # (PrfPair, PrfKey, KdfSalt) may appear ONLY inside src/params.rs, while public tree/chain P tags appear
+    # only in algorithm modules outside src/params.rs.
     sec_impl = re.search(r"impl\s+SecretKey\s*\{(.*?)\n\}", params_src, re.S)
     if not sec_impl or re.search(r"\bfn\s+hasher\b|->\s*TreeHasher\b", sec_impl.group(1)):
         errors.append("SecretKey must not expose a raw TreeHasher (use narrow secret-domain methods)")
-    used_kinds = set()
+    used_tags = set()
     for rel, src in shipped_sources.items():
         code = strip_cfg_test_items(src)
-        for kind in re.findall(r"tweak\(\s*TweakKind::([A-Za-z0-9_]+)", code):
-            used_kinds.add(kind)
-            if kind in SECRET_KINDS and rel != "src/params.rs":
-                errors.append(f"{rel}: secret tweak TweakKind::{kind} used outside SecretKey in src/params.rs")
-            elif kind in PUBLIC_KINDS and rel == "src/params.rs":
-                errors.append(f"{rel}: public tweak TweakKind::{kind} used inside src/params.rs")
-            elif kind not in ALL_KINDS:
-                errors.append(f"{rel}: unknown TweakKind::{kind}")
+        for tag in re.findall(r"DomainTag::([A-Za-z0-9_]+)", code):
+            used_tags.add(tag)
+            if tag in SECRET_TAGS and rel != "src/params.rs":
+                errors.append(f"{rel}: secret tag DomainTag::{tag} used outside SecretKey in src/params.rs")
+            elif tag in PUBLIC_TREE_TAGS and rel == "src/params.rs":
+                errors.append(f"{rel}: public tree tag DomainTag::{tag} used inside src/params.rs")
+            elif tag not in ALL_TAGS:
+                errors.append(f"{rel}: unknown DomainTag::{tag}")
 
-    if used_kinds != ALL_KINDS:
-        errors.append(f"unused TweakKind variants in shipped src/: {sorted(ALL_KINDS - used_kinds)}")
+    if used_tags != ALL_TAGS:
+        errors.append(f"unused DomainTag variants in shipped src/: {sorted(ALL_TAGS - used_tags)}")
 
     return errors
 
 
 def self_test(params_src, spec_text, shipped_sources, verify_src):
-    bad_ctx = params_src.replace('"BLINCS-48-X 2026-11-28 content"', '"BLINCS-48-X 2026-11-28 public hash"', 1)
+    bad_ctx = params_src.replace('"BLINCS-ctx32-v1"', '"Signet 2026-11-28 randomness: mix"', 1)
     ctx_errs = check_static(bad_ctx, spec_text, shipped_sources, verify_src)
     if not any("duplicate context string" in e for e in ctx_errs):
         raise RuntimeError(f"self-test failed: duplicate CTX diagnostic not triggered: {ctx_errs}")
 
-    bad_spec = spec_text.replace('| `CONTENT` | `"BLINCS-48-X 2026-11-28 content"` |', '| `CONTENT` | `"BLINCS-48-X 2026-11-28 wrong"` |', 1)
+    bad_spec = spec_text.replace('| `CTX32` | `"BLINCS-ctx32-v1"` |', '| `CTX32` | `"BLINCS-ctx32-wrong"` |', 1)
     if not check_static(params_src, bad_spec, shipped_sources, verify_src):
-        raise RuntimeError("self-test failed: SPEC.md name-to-value mismatch escaped")
+        raise RuntimeError("self-test failed: SPEC.md context mismatch escaped")
 
-    bad_tag = params_src.replace("FewSelect = 7,", "FewSelect = 6,", 1)
+    bad_tag = params_src.replace("KdfVk = 0x0B,", "KdfVk = 0x0A,", 1)
     tag_errs = check_static(bad_tag, spec_text, shipped_sources, verify_src)
-    if not any("duplicate TweakKind tag" in e for e in tag_errs):
-        raise RuntimeError(f"self-test failed: duplicate TweakKind tag escaped: {tag_errs}")
+    if not any("duplicate DomainTag tag" in e for e in tag_errs):
+        raise RuntimeError(f"self-test failed: duplicate DomainTag tag escaped: {tag_errs}")
 
     bad_role = dict(shipped_sources)
-    bad_role["src/few_time.rs"] = bad_role["src/few_time.rs"] + "\nlet _ = tweak(TweakKind::ChainSecret, 0, 0, 0, 0, 0);\n"
+    bad_role["src/few_time.rs"] = bad_role["src/few_time.rs"] + "\nlet _ = DomainTag::PrfPair;\n"
     if not check_static(params_src, spec_text, bad_role, verify_src):
-        raise RuntimeError("self-test failed: secret tweak outside SecretKey escaped")
+        raise RuntimeError("self-test failed: secret tag outside SecretKey escaped")
 
-    bad_verify = verify_src.replace("FewSelect = 7,", "FewSelect = 6,", 1)
+    bad_verify = verify_src.replace("KdfVk = 0x0B,", "KdfVk = 0x0A,", 1)
     if not check_static(params_src, spec_text, shipped_sources, bad_verify):
-        raise RuntimeError("self-test failed: signet-verify TweakKind mismatch escaped")
+        raise RuntimeError("self-test failed: signet-verify DomainTag mismatch escaped")
 
 
 def check_dynamic_reference():
@@ -196,72 +212,80 @@ def check_dynamic_reference():
     import blincs
 
     orig_keyed = blake3.keyed_hash
+    orig_keyed_xof = blake3.keyed_hash_xof
     orig_derive = blake3.derive_key
 
     derived_ctxs = set()
-    ver_sec_tweaks = []
-    ver_pub_tweaks = []
-    upors_sec_tweaks = []
-    upors_pub_tweaks = []
-    wots_sec_tweaks = []
-    wots_pub_tweaks = []
+    ver_s_inputs = []
+    ver_kv_inputs = []
+    ver_p_inputs = []
+    fors_s_inputs = []
+    fors_p_inputs = []
+    wots_s_inputs = []
+    wots_p_inputs = []
 
     seed = bytes(range(32))
-    k_sec_expected = orig_derive(blincs.CTX_SECRET_VALUES, seed)
-    pk_seed = orig_derive(blincs.CTX_PUBLIC_SEED, seed)[:16]
-    k_pub_expected = orig_derive(blincs.CTX_PUBLIC_HASH, pk_seed)
-    id_bytes = bytes.fromhex("270129151a4f2b2a23b1b6c5a1d13d8377c531d0472f7dc6ad66d26579d80cc9")
+    s_key = orig_derive(blincs.CTX_SECRET_SEED, seed)
+    pk_seed = orig_derive(blincs.CTX_PUBLIC_SEED, seed)[: blincs.N]
+    p_key = pk_seed + (b"\x00" * (32 - blincs.N))
+    id_bytes = bytes.fromhex("812a96b47b97eef1f9527a0db07f0dce89cb0fdb6d84d985e471f9e8bd9a127f7fdbf8d2339221b0")
+    kv_key = orig_keyed(p_key, blincs.kdf_vk_input(id_bytes[blincs.N :]))
     imp_bytes = open(os.path.join(ROOT, "test_vectors", "reference-imprint-1.bin"), "rb").read()
-    ref_ctx = b"BLINCS-48-X reference vector v1"
+    ref_ctx = b"BLINCS-BLAKE3-q40-160-hc16-7-7-7-7-14 reference vector v1"
 
-    bucket = [ver_sec_tweaks, ver_pub_tweaks]
+    bucket = [ver_s_inputs, ver_kv_inputs, ver_p_inputs]
 
     def traced_derive(ctx, data):
         derived_ctxs.add(ctx)
         return orig_derive(ctx, data)
 
     def traced_keyed(key, data):
-        if len(data) >= 16:
-            tw = data[:16]
-            if key == k_sec_expected:
-                bucket[0].append(tw)
-            elif key == k_pub_expected:
-                bucket[1].append(tw)
+        if key == s_key:
+            bucket[0].append(data[:16])
+        elif key == kv_key:
+            bucket[1].append(data[:16])
+        elif key == p_key:
+            bucket[2].append(data[:16])
         return orig_keyed(key, data)
+
+    def traced_keyed_xof(key, data, out_len):
+        if key == s_key:
+            bucket[0].append(data[:16])
+        return orig_keyed_xof(key, data, out_len)
 
     blake3.derive_key = traced_derive
     blake3.keyed_hash = traced_keyed
+    blake3.keyed_hash_xof = traced_keyed_xof
     try:
         sid = blincs.SignetId(id_bytes)
-        if not sid.verify(ref_ctx, b"hello, BLINCS", imp_bytes):
+        if not sid.verify(ref_ctx, b"hello, BLINCS-144", imp_bytes):
             raise RuntimeError("reference verification failed")
 
-        bucket[0], bucket[1] = upors_sec_tweaks, upors_pub_tweaks
-        upors_leaves = [
-            blincs.chain_leaf(k_sec_expected, k_pub_expected, blincs.UPORS_LAYER, 42, i, blincs.UPORS_N, blincs.UPORS_STEPS)
-            for i in range(4)
-        ]
-        _ = blincs.merkle_tree(k_pub_expected, blincs.UPORS_LAYER, 42, upors_leaves)
+        bucket[0], bucket[1], bucket[2] = fors_s_inputs, [], fors_p_inputs
+        fors_leaves = []
+        for g in range(0, 8, 2):
+            pair = blincs.prf_pair(s_key, blincs.FORS_LAYER_BYTE, blincs.PRF_ROLE_FORS, 42, g >> 1)
+            fors_leaves.append(blake3.keyed_hash(p_key, blincs.fors_leaf_input(42, g, pair[: blincs.N]))[: blincs.N])
+            fors_leaves.append(blake3.keyed_hash(p_key, blincs.fors_leaf_input(42, g + 1, pair[blincs.N :]))[: blincs.N])
+        _ = blincs.merkle_tree(p_key, blincs.FORS_LAYER_BYTE, 42, fors_leaves)
 
-        bucket[0], bucket[1] = wots_sec_tweaks, wots_pub_tweaks
-        wots_leaves = [
-            blincs.chain_leaf(k_sec_expected, k_pub_expected, 0, 7, leaf, blincs.WOTS_N, blincs.WOTS_STEPS)
-            for leaf in range(4)
-        ]
-        _ = blincs.merkle_tree(k_pub_expected, 0, 7, wots_leaves)
+        bucket[0], bucket[1], bucket[2] = wots_s_inputs, [], wots_p_inputs
+        wots_leaves = [blincs.wots_leaf_pk(s_key, p_key, 0, leaf) for leaf in range(4)]
+        _ = blincs.merkle_tree(p_key, 0, 0, wots_leaves)
     finally:
         blake3.derive_key = orig_derive
         blake3.keyed_hash = orig_keyed
+        blake3.keyed_hash_xof = orig_keyed_xof
 
-    if len(ver_sec_tweaks) != 0 or len(ver_pub_tweaks) == 0 or len(ver_pub_tweaks) != len(set(ver_pub_tweaks)):
-        raise RuntimeError("verify tweak invariant failed")
-    if len(upors_sec_tweaks) != 4 * blincs.UPORS_N or len(set(upors_sec_tweaks)) != 4 * blincs.UPORS_N or len(upors_pub_tweaks) != len(set(upors_pub_tweaks)):
-        raise RuntimeError("U-PORS tweak invariant failed")
-    if len(wots_sec_tweaks) != 4 * blincs.WOTS_N or len(set(wots_sec_tweaks)) != 4 * blincs.WOTS_N or len(wots_pub_tweaks) != len(set(wots_pub_tweaks)):
-        raise RuntimeError("WOTS+C tweak invariant failed")
-    if not set(upors_sec_tweaks).isdisjoint(wots_sec_tweaks) or not set(upors_pub_tweaks).isdisjoint(wots_pub_tweaks):
-        raise RuntimeError("U-PORS and WOTS+C tweaks overlapped")
-    return len(ver_pub_tweaks), len(upors_pub_tweaks), len(wots_pub_tweaks), len(derived_ctxs)
+    if len(ver_s_inputs) != 0 or len(ver_kv_inputs) != 2 or len(ver_p_inputs) == 0 or len(ver_p_inputs) != len(set(ver_p_inputs)):
+        raise RuntimeError(f"verify domain invariant failed: S={len(ver_s_inputs)} K_v={len(ver_kv_inputs)} P={len(ver_p_inputs)} unique={len(set(ver_p_inputs))}")
+    if len(fors_s_inputs) != 4 or len(set(fors_s_inputs)) != 4 or len(fors_p_inputs) != len(set(fors_p_inputs)):
+        raise RuntimeError("FORS prefix uniqueness invariant failed")
+    if len(wots_s_inputs) != 4 * blincs.WOTS_PAIRS or len(set(wots_s_inputs)) != 4 * blincs.WOTS_PAIRS or len(wots_p_inputs) != len(set(wots_p_inputs)):
+        raise RuntimeError("WOTS/HT prefix uniqueness invariant failed")
+    if not set(fors_s_inputs).isdisjoint(wots_s_inputs) or not set(fors_p_inputs).isdisjoint(wots_p_inputs):
+        raise RuntimeError("FORS and WOTS/HT prefixes overlapped")
+    return len(ver_p_inputs), len(fors_p_inputs), len(wots_p_inputs), len(derived_ctxs)
 
 
 def main():
@@ -280,10 +304,10 @@ def main():
             print("FAIL:", e, file=sys.stderr)
         return 1
 
-    n_ver, n_upors, n_wots, n_ctx = check_dynamic_reference()
+    n_ver, n_fors, n_wots, n_ctx = check_dynamic_reference()
     print(
-        f"domain_sep.py PASSED (self-test 5/5 caught; 11 CTX + {len(ALL_KINDS)} TweakKind SPEC-table exact match, SecretKey boundary & signet-verify parity; "
-        f"dynamic trace: {n_ver} unique verify K_pub / 0 K_sec, {n_upors} U-PORS + {n_wots} WOTS+C/Merkle disjoint tweaks, {n_ctx} contexts)."
+        f"domain_sep.py PASSED (self-test 5/5 caught; 8 CTX + {len(ALL_TAGS)} DomainTag SPEC-table exact match, SecretKey boundary & signet-verify parity; "
+        f"dynamic trace: {n_ver} unique verify P / 2 K_v / 0 S, {n_fors} FORS + {n_wots} WOTS/HT disjoint prefixes, {n_ctx} contexts)."
     )
     return 0
 
