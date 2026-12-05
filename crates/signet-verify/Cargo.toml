@@ -2,13 +2,21 @@
 name = "signet-verify"
 version = "0.1.0"
 edition = "2024"
-description = "Standalone #![no_std], zero-alloc, zero-table verifier for BLINCS (BLINCS-48-X) signatures."
+description = "Standalone #![no_std], zero-alloc, zero-ROM-table verifier for BLINCS-160 (BLINCS-BLAKE3-q40-192-hc16-7-7-7-7-14, PID = 0x5A) signatures."
 repository = "https://github.com/servil-software-factory/signet"
 license = "MIT OR Apache-2.0 OR TGPPL-1.0" # OR BOSL-1.0, see LICENSE-BOSL.txt
 
 [dependencies]
-blake3 = { version = "=1.8.7", default-features = false, features = ["pure"] }
 constant_time_eq = { version = "=0.4.2", default-features = false }
+
+# Matches `blake3-servil-core = "=0.15.0"` supported targets (`build.rs`); all other targets
+# (including freestanding `wasm32-unknown-unknown` and `thumbv7em-none-eabihf`) fall back to
+# pure-Rust `blake3`.
+[target.'cfg(all(target_endian = "little", target_pointer_width = "64", any(all(target_arch = "x86_64", any(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")), target_os = "none")), all(target_arch = "aarch64", any(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")), target_os = "macos", target_os = "none")), all(target_arch = "riscv64", any(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")), target_os = "none")))))'.dependencies]
+blake3-servil-core = { version = "=0.15.0", default-features = false }
+
+[target.'cfg(not(all(target_endian = "little", target_pointer_width = "64", any(all(target_arch = "x86_64", any(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")), target_os = "none")), all(target_arch = "aarch64", any(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")), target_os = "macos", target_os = "none")), all(target_arch = "riscv64", any(all(target_os = "linux", any(target_env = "gnu", target_env = "musl")), target_os = "none"))))))'.dependencies]
+blake3 = { version = "=1.8.7", default-features = false, features = ["pure"] }
 
 [lints]
 workspace = true

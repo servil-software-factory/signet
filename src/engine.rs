@@ -1,15 +1,23 @@
-//! Internal BLINCS hashing engine isolating all `blake3-servil-core` batch, chain, counter,
-//! and single-block primitives behind one narrow boundary (ready for `BLAKE3` #583–#586).
+//! Internal BLINCS-160 hashing engine isolating all `blake3-servil-core` single-block,
+//! whole-block `64 B -> 24 B` Merkle pair-fold, and `40 B -> 24 B` fixed/variable-length
+//! SIMD chain primitives behind one narrow boundary.
 
-use crate::params::{N, first_n};
-pub(crate) use blake3_servil_core::throughput::{Batch, Block, Packed};
-use blake3_servil_core::throughput::{Prepared, TreeHasher, hash as throughput_hash};
+use crate::params::{N, WOTS_STEPS, first_n};
+use blake3_servil_core::throughput::{Batch, Block, TreeHasher};
 use blake3_servil_core::{BLOCK_LEN, Mode};
 
-/// Execution dispatch policy for `blake3-servil-core` batch operations.
+/// Minimum batch size routed through `Dispatch::Bulk` (below this, `Dispatch::OnCore` avoids
+/// wide-unit setup overhead on tiny Merkle tail levels).
+pub(crate) const BULK_BATCH_MIN: usize = 64;
+
+/// Execution dispatch policy for single-threaded `blake3-servil-core` batch operations.
+///
+/// Both modes execute strictly on the calling thread (`blake3-servil-core` never spawns worker
+/// threads or touches a thread pool); `Bulk` permits wide SIMD execution units (AVX-512 / SME2)
+/// on the calling core whereas `OnCore` stays on lightweight on-core SIMD (`TreeHasher::on_this_core`).
 #[derive(Clone, Copy)]
 pub(crate) enum Dispatch {
-    /// Wide bulk signing/keygen waves (uses SME2 when available).
+    /// Wide bulk signing/keygen waves on the calling thread (AVX-512 / SME2 when available).
     Bulk,
     /// Small on-core verification and active-chain waves (`TreeHasher::on_this_core`).
     OnCore,
@@ -24,254 +32,203 @@ pub(crate) fn tree_hasher(key: &[u8; 32], dispatch: Dispatch) -> TreeHasher {
     }
 }
 
-/// Native on-core packed SIMD width (`11` = NEON `8+3` on AArch64; `8` = AVX2 on x86-64).
-#[cfg(target_arch = "aarch64")]
-pub(crate) const CORE_PACKED_WIDTH: usize = 11;
-/// Native on-core packed SIMD width (`11` = NEON `8+3` on AArch64; `8` = AVX2 on x86-64).
-#[cfg(not(target_arch = "aarch64"))]
-pub(crate) const CORE_PACKED_WIDTH: usize = 8;
-
-/// Stack capacity for small packed-48 batches (covers both `UPORS_K = 9` and AArch64 `11`-lane pad).
-pub(crate) const STACK_PACKED_CAP: usize = 11;
-
-const _: () = assert!(STACK_PACKED_CAP >= CORE_PACKED_WIDTH && STACK_PACKED_CAP >= crate::params::UPORS_K);
-
-/// Pad AArch64 NEON packed batches of `7..11` messages to `11` (`BLAKE3` #583).
-#[inline]
-pub(crate) const fn core_pad_width(active: usize) -> usize {
-    #[cfg(target_arch = "aarch64")]
-    {
-        match active {
-            7..CORE_PACKED_WIDTH => CORE_PACKED_WIDTH,
-            _ => active,
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        active
-    }
+/// Caller-provided scratch buffers for zero-allocation in-place variable-length Winternitz chain waves.
+pub(crate) struct VarlenScratch<'a> {
+    pub(crate) active_idx: &'a mut [usize],
+    pub(crate) active_rem: &'a mut [u32],
+    pub(crate) out32: &'a mut [[u8; 32]],
 }
 
-/// Sort active `(remaining_steps, chain_index)` entries longest-first for continuous-refill scheduling.
-#[inline]
-pub(crate) fn sort_chain_queue(queue: &mut [(u8, u8)]) {
-    queue.sort_unstable_by_key(|x| core::cmp::Reverse(x.0));
-}
-
-#[inline]
-fn truncate_16(raw: &[[u8; 32]], out16: &mut [[u8; N]]) {
-    for (dst, src) in out16.iter_mut().zip(raw.iter()) {
-        *dst = first_n(src);
-    }
-}
-
-/// Prepared keyed hashing engine for public BLINCS tree, chain, and grinding operations.
+/// Prepared keyed hashing engine for public BLINCS-160 tree and chain operations (`06`–`0A`).
 pub(crate) struct HashEngine {
-    key: [u8; 32],
     hasher: TreeHasher,
 }
 
 impl HashEngine {
     pub(crate) fn new(key: [u8; 32], dispatch: Dispatch) -> Self {
-        Self { key, hasher: tree_hasher(&key, dispatch) }
+        Self { hasher: tree_hasher(&key, dispatch) }
     }
 
-    /// Hash a single-block (`<= 64`-byte) message on the aligned `Block` path (`BLAKE3` #586).
+    /// Hash a single-block (`<= 64`-byte) message using the prepared `TreeHasher` key schedule.
     #[inline]
     pub(crate) fn hash_short(&self, bytes: &[u8]) -> [u8; 32] {
         assert!(bytes.len() <= BLOCK_LEN);
-        let mut blk = Block::ZERO;
-        blk.0[..bytes.len()].copy_from_slice(bytes);
-        *throughput_hash(Mode::Keyed(&self.key), &[blk], bytes.len()).as_bytes()
+        *self.hasher.hash(bytes).as_bytes()
     }
 
-    /// Hash a single-block (`<= 64`-byte) message and truncate to `N = 16` bytes.
+    /// Hash a single-block (`<= 64`-byte) message and truncate to `N = 24` bytes.
     #[inline]
     pub(crate) fn hash_short_n(&self, bytes: &[u8]) -> [u8; N] {
         first_n(&self.hash_short(bytes))
     }
 
-    /// Hash an arbitrary-length message (e.g. `352`-byte `WOTS_PK`) and truncate to `N = 16` bytes.
+    /// Hash `blocks.len()` contiguous 64-byte messages (`WOTS_OTK_NODE`, `NODE`, `H_COMMIT_NODE`)
+    /// via full-width SIMD `TreeHasher::hash_many` and truncate each digest to `N = 24` bytes.
     #[inline]
-    pub(crate) fn hash_n(&self, bytes: &[u8]) -> [u8; N] {
-        first_n(self.hasher.hash(bytes).as_bytes())
-    }
-
-    /// Hash `blocks.len()` 64-byte leaf blocks and write truncated `16`-byte digests to `out16`.
-    pub(crate) fn hash_blocks_64_n(&self, blocks: &[Block], scratch: &mut [[u8; 32]], out16: &mut [[u8; N]]) {
-        assert_eq!(blocks.len(), out16.len());
-        let raw = &mut scratch[..blocks.len()];
-        self.hasher.hash_many(&Batch::from_blocks(blocks, BLOCK_LEN), raw);
-        truncate_16(raw, out16);
-    }
-
-    /// Hash the first `out16.len()` messages of a multi-block `Batch` into `16`-byte digests.
-    pub(crate) fn hash_batch_n(&self, batch: &Batch, scratch: &mut [[u8; 32]], out16: &mut [[u8; N]]) {
-        let count = out16.len();
-        let raw = &mut scratch[..count];
-        self.hasher.hash_many(&batch.part(0..count), raw);
-        truncate_16(raw, out16);
-    }
-
-    /// Hash `out16.len()` packed `48`-byte Merkle node inputs from a heap `Packed<48>` buffer.
-    pub(crate) fn hash_packed_48_bulk(&self, nodes: &Packed<48>, scratch: &mut [[u8; 32]], out16: &mut [[u8; N]]) {
-        let count = out16.len();
-        if count == 1 {
-            out16[0] = self.hash_short_n(&nodes[0]);
+    pub(crate) fn hash_many_64(&self, blocks: &[Block], out32: &mut [[u8; 32]], out24: &mut [[u8; N]]) {
+        assert_eq!(blocks.len(), out32.len());
+        assert_eq!(blocks.len(), out24.len());
+        if blocks.is_empty() {
             return;
         }
-        let raw = &mut scratch[..count];
-        self.hasher.hash_many(&nodes.part(0..count), raw);
-        truncate_16(raw, out16);
-    }
-
-    /// Hash `count` (`1..=STACK_PACKED_CAP`) packed `48`-byte Merkle node inputs on stack (`BLAKE3` #583).
-    pub(crate) fn hash_packed_48_stack(&self, buf: &[[u8; 48]; STACK_PACKED_CAP], count: usize, out16: &mut [[u8; N]]) {
-        assert!((1..=STACK_PACKED_CAP).contains(&count) && count <= out16.len());
-        if count == 1 {
-            out16[0] = self.hash_short_n(&buf[0]);
-            return;
-        }
-        let run = core_pad_width(count);
-        let mut raw = [[0u8; 32]; STACK_PACKED_CAP];
-        self.hasher.hash_many(&buf[..run], &mut raw[..run]);
-        truncate_16(&raw[..count], &mut out16[..count]);
-    }
-
-    fn feedback_steps(&self, b32: &mut Packed<32>, count: usize, steps: core::ops::Range<u8>, scratch: &mut [[u8; 32]]) {
-        for step in steps {
-            let step_bytes = u32::from(step).to_le_bytes();
-            for (m, o) in b32[..count].iter_mut().zip(scratch[..count].iter()) {
-                m[12..16].copy_from_slice(&step_bytes);
-                m[16..32].copy_from_slice(&o[..N]);
-            }
-            self.hasher.hash_many(&b32.part(0..count), &mut scratch[..count]);
+        let batch = Batch::from_blocks(blocks, 64);
+        self.hasher.hash_many(&batch, out32);
+        for (dst, src) in out24.iter_mut().zip(out32.iter()) {
+            dst.copy_from_slice(&src[..N]);
         }
     }
 
-    /// Advance `out16.len()` `32`-byte chains by `steps` fixed iterations (`BLAKE3` #584).
-    pub(crate) fn advance_chains_fixed(&self, b32: &mut Packed<32>, steps: u8, scratch: &mut [[u8; 32]], out16: &mut [[u8; N]]) {
-        let count = out16.len();
-        assert!(steps >= 1);
-        self.hasher.hash_many(&b32.part(0..count), &mut scratch[..count]);
-        self.feedback_steps(b32, count, 1..steps, scratch);
-        truncate_16(&scratch[..count], out16);
-    }
-
-    /// Advance a two-stage bulk wave (`0..long_count` × `long_steps`, `long_count..` × `short_steps`, `BLAKE3` #584).
-    pub(crate) fn advance_chains_staged(
+    /// Fold `out24.len()` adjacent 24-byte child pairs (`prefix12 || le32(start_u + i) || left24 || right24`,
+    /// 64 B exact) directly into 24-byte parent digests using caller-provided `blocks`/`out32` scratch.
+    #[inline]
+    pub(crate) fn hash_pairs_24_with_scratch(
         &self,
-        b32: &mut Packed<32>,
-        long_count: usize,
-        short_steps: u8,
-        long_steps: u8,
-        scratch: &mut [[u8; 32]],
-        out16: &mut [[u8; N]],
+        prefix12: &[u8; 12],
+        start_u: u32,
+        children: &[[u8; N]],
+        blocks: &mut [Block],
+        out32: &mut [[u8; 32]],
+        out24: &mut [[u8; N]],
     ) {
-        let total_count = out16.len();
-        assert!(long_count <= total_count && short_steps >= 1 && short_steps < long_steps);
-        self.hasher.hash_many(&b32.part(0..total_count), &mut scratch[..total_count]);
-        self.feedback_steps(b32, total_count, 1..short_steps, scratch);
-        truncate_16(&scratch[long_count..total_count], &mut out16[long_count..total_count]);
-        self.feedback_steps(b32, long_count, short_steps..long_steps, scratch);
-        truncate_16(&scratch[..long_count], &mut out16[..long_count]);
+        let count = out24.len();
+        assert_eq!(children.len(), count * 2);
+        assert!(blocks.len() >= count && out32.len() >= count);
+        let count_u32 = u32::try_from(count).expect("pair batch count fits u32");
+        assert!(start_u.checked_add(count_u32).is_some(), "hash_pairs_24 start_u + count overflow");
+        for i in 0..count {
+            let u = start_u + u32::try_from(i).unwrap();
+            let dst = &mut blocks[i].0;
+            dst[..12].copy_from_slice(prefix12);
+            dst[12..16].copy_from_slice(&u.to_le_bytes());
+            dst[16..40].copy_from_slice(&children[2 * i]);
+            dst[40..64].copy_from_slice(&children[2 * i + 1]);
+        }
+        self.hash_many_64(&blocks[..count], &mut out32[..count], out24);
     }
 
-    /// Zero-allocation continuous-refill variable-length `32`-byte chain evaluator (`BLAKE3` #584).
-    pub(crate) fn advance_chains_varlen<const MAX_N: usize>(&self, init32: &[[u8; 32]], steps: &[u8], out16: &mut [[u8; N]]) {
-        let n = init32.len();
-        assert!(n <= MAX_N && n == steps.len() && n == out16.len());
+    /// Hash `blocks.len()` 40-byte `FORS_LEAF` inputs (`header16 || secret24` in the first 40 bytes
+    /// of each `Block`) directly into 24-byte leaf digests via full-width SIMD `TreeHasher::hash_many`.
+    /// `Batch::from_blocks_with(blocks, 40, ...)` guarantees bytes `40..64` are zeroed on every block.
+    #[inline]
+    pub(crate) fn hash_fors_leaves(&self, blocks: &mut [Block], out32: &mut [[u8; 32]], out24: &mut [[u8; N]]) {
+        assert_eq!(blocks.len(), out32.len());
+        assert_eq!(blocks.len(), out24.len());
+        if blocks.is_empty() {
+            return;
+        }
+        let batch = Batch::from_blocks_with(blocks, 40, |_, _| {});
+        self.hasher.hash_many(&batch, out32);
+        for (dst, src) in out24.iter_mut().zip(out32.iter()) {
+            dst.copy_from_slice(&src[..N]);
+        }
+    }
 
-        let mut queue = [(0u8, 0u8); MAX_N];
-        let mut qlen = 0usize;
-        for i in 0..n {
-            if steps[i] == 0 {
-                out16[i].copy_from_slice(&init32[i][16..32]);
+    /// Advance `blocks.len()` 40-byte Winternitz chains (`prefix12 || le32(p_0) || state24` in the
+    /// first 40 bytes of each `Block`) by `steps` fixed iterations in lockstep SIMD via `TreeHasher::hash_many`.
+    /// `Batch::from_blocks_with(blocks, 40, ...)` guarantees bytes `40..64` are zeroed on every block.
+    #[inline]
+    pub(crate) fn hash_chains_fixed(&self, blocks: &mut [Block], steps: u32, out32: &mut [[u8; 32]], out24: &mut [[u8; N]]) {
+        let count = blocks.len();
+        assert_eq!(count, out32.len());
+        assert_eq!(count, out24.len());
+        if count == 0 {
+            return;
+        }
+        let max_steps = u32::from(WOTS_STEPS);
+        assert!(steps <= max_steps, "Winternitz fixed steps exceeds WOTS_STEPS");
+        for blk in blocks.iter() {
+            let pos = u32::from_le_bytes(blk.0[12..16].try_into().unwrap());
+            assert!(pos.checked_add(steps).is_some_and(|end| end <= max_steps), "Winternitz chain position out of bounds");
+        }
+        if steps == 0 {
+            for (dst, blk) in out24.iter_mut().zip(blocks.iter()) {
+                dst.copy_from_slice(&blk.0[16..40]);
+            }
+            return;
+        }
+        for s in 0..steps {
+            let batch = Batch::from_blocks_with(blocks, 40, |_, _| {});
+            self.hasher.hash_many(&batch, out32);
+            if s + 1 < steps {
+                for (blk, digest) in blocks.iter_mut().zip(out32.iter()) {
+                    let next_pos = u32::from_le_bytes(blk.0[12..16].try_into().unwrap()) + 1;
+                    blk.0[12..16].copy_from_slice(&next_pos.to_le_bytes());
+                    blk.0[16..40].copy_from_slice(&digest[..N]);
+                }
             } else {
-                queue[qlen] = (steps[i], u8::try_from(i).unwrap());
-                qlen += 1;
+                for (dst, digest) in out24.iter_mut().zip(out32.iter()) {
+                    dst.copy_from_slice(&digest[..N]);
+                }
             }
         }
-        sort_chain_queue(&mut queue[..qlen]);
+    }
 
-        let mut lane_in = [[0u8; 32]; CORE_PACKED_WIDTH];
-        let mut lane_out = [[0u8; 32]; CORE_PACKED_WIDTH];
-        let mut lane_rem = [0u8; CORE_PACKED_WIDTH];
-        let mut lane_step = [0u32; CORE_PACKED_WIDTH];
-        let mut lane_idx = [0usize; CORE_PACKED_WIDTH];
-        let mut active = qlen.min(CORE_PACKED_WIDTH);
-        let mut qpos = active;
-        for (slot, &(rem, idx_u8)) in queue[..active].iter().enumerate() {
-            let idx = usize::from(idx_u8);
-            lane_in[slot] = init32[idx];
-            lane_step[slot] = u32::from_le_bytes(init32[idx][12..16].try_into().unwrap());
-            lane_rem[slot] = rem;
-            lane_idx[slot] = idx;
+    /// Advance `blocks.len()` 40-byte Winternitz chains in place by per-chain `steps[i]` iterations
+    /// in compact step-synchronized SIMD waves (zero heap allocation, single `blocks` buffer).
+    /// Clobbers `blocks` during compaction; `Batch::from_blocks_with(blocks, 40, ...)` guarantees
+    /// bytes `40..64` are zeroed on every SIMD block.
+    pub(crate) fn hash_chains_varlen_in_place(&self, blocks: &mut [Block], steps: &[u32], sc: &mut VarlenScratch<'_>, out24: &mut [[u8; N]]) {
+        let n = blocks.len();
+        assert_eq!(n, steps.len());
+        assert_eq!(n, out24.len());
+        assert!(sc.active_idx.len() >= n && sc.active_rem.len() >= n && sc.out32.len() >= n);
+        let max_steps = u32::from(WOTS_STEPS);
+        let mut active = 0usize;
+        for i in 0..n {
+            let st = steps[i];
+            let pos = u32::from_le_bytes(blocks[i].0[12..16].try_into().unwrap());
+            assert!(pos.checked_add(st).is_some_and(|end| end <= max_steps), "Winternitz varlen chain position out of bounds");
+            if st == 0 {
+                out24[i].copy_from_slice(&blocks[i].0[16..40]);
+            } else {
+                if active != i {
+                    blocks[active] = blocks[i];
+                }
+                sc.active_idx[active] = i;
+                sc.active_rem[active] = st;
+                active += 1;
+            }
         }
-
         while active > 0 {
             if active == 1 {
-                lane_out[0] = self.hash_short(&lane_in[0]);
-            } else {
-                let run = core_pad_width(active);
-                self.hasher.hash_many(&lane_in[..run], &mut lane_out[..run]);
-            }
-
-            let mut s = 0usize;
-            while s < active {
-                lane_rem[s] -= 1;
-                if lane_rem[s] == 0 {
-                    out16[lane_idx[s]] = first_n(&lane_out[s]);
-                    if qpos < qlen {
-                        let (rem, idx_u8) = queue[qpos];
-                        qpos += 1;
-                        let idx = usize::from(idx_u8);
-                        lane_in[s] = init32[idx];
-                        lane_step[s] = u32::from_le_bytes(init32[idx][12..16].try_into().unwrap());
-                        lane_rem[s] = rem;
-                        lane_idx[s] = idx;
-                        s += 1;
+                // Drain final lone active chain directly via single-block `hash_short`.
+                let orig = sc.active_idx[0];
+                let mut blk = blocks[0].0;
+                let mut rem = sc.active_rem[0];
+                while rem > 0 {
+                    let digest = self.hash_short(&blk[..40]);
+                    rem -= 1;
+                    if rem > 0 {
+                        let next_pos = u32::from_le_bytes(blk[12..16].try_into().unwrap()) + 1;
+                        blk[12..16].copy_from_slice(&next_pos.to_le_bytes());
+                        blk[16..40].copy_from_slice(&digest[..N]);
                     } else {
-                        active -= 1;
-                        lane_in[s] = lane_in[active];
-                        lane_out[s] = lane_out[active];
-                        lane_rem[s] = lane_rem[active];
-                        lane_step[s] = lane_step[active];
-                        lane_idx[s] = lane_idx[active];
+                        out24[orig].copy_from_slice(&digest[..N]);
                     }
+                }
+                break;
+            }
+            let batch = Batch::from_blocks_with(&mut blocks[..active], 40, |_, _| {});
+            self.hasher.hash_many(&batch, &mut sc.out32[..active]);
+            let mut next_active = 0usize;
+            for k in 0..active {
+                let rem = sc.active_rem[k] - 1;
+                if rem == 0 {
+                    out24[sc.active_idx[k]].copy_from_slice(&sc.out32[k][..N]);
                 } else {
-                    lane_step[s] += 1;
-                    lane_in[s][12..16].copy_from_slice(&lane_step[s].to_le_bytes());
-                    lane_in[s][16..32].copy_from_slice(&lane_out[s][..N]);
-                    s += 1;
+                    if next_active != k {
+                        blocks[next_active] = blocks[k];
+                        sc.active_idx[next_active] = sc.active_idx[k];
+                    }
+                    let blk = &mut blocks[next_active].0;
+                    let next_pos = u32::from_le_bytes(blk[12..16].try_into().unwrap()) + 1;
+                    blk[12..16].copy_from_slice(&next_pos.to_le_bytes());
+                    blk[16..40].copy_from_slice(&sc.out32[k][..N]);
+                    sc.active_rem[next_active] = rem;
+                    next_active += 1;
                 }
             }
+            active = next_active;
         }
-    }
-
-    /// Grind the smallest counter in `0..limit` whose digest of `tmpl` satisfies `accept` (`BLAKE3` #585).
-    pub(crate) fn grind_counter<T>(
-        &self,
-        tmpl: &[u8],
-        counter_word: usize,
-        limit: u64,
-        scratch: &mut [[u8; 32]],
-        mut accept: impl FnMut(&[u8; 32]) -> Option<T>,
-    ) -> Option<(u32, [u8; 32], T)> {
-        const BATCH: usize = 1024;
-        assert!(limit <= (1u64 << 32) && limit.is_multiple_of(BATCH as u64));
-        let out = &mut scratch[..BATCH];
-        let mut start = 0u64;
-        while start < limit {
-            let start_u32 = u32::try_from(start).unwrap();
-            self.hasher.hash_counter_range(tmpl, counter_word, start_u32, out);
-            for (i, digest) in out.iter().enumerate() {
-                if let Some(parsed) = accept(digest) {
-                    return Some((start_u32 + u32::try_from(i).unwrap(), *digest, parsed));
-                }
-            }
-            start += BATCH as u64;
-        }
-        None
     }
 }

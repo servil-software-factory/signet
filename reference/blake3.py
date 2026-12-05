@@ -1,9 +1,10 @@
-"""BLAKE3 in plain Python, written from the BLAKE3 specification for BLINCS's reference implementation.
+"""BLAKE3 in plain Python, written from the BLAKE3 specification for BLINCS-144's reference implementation.
 
-It is independent of the library BLINCS's Rust code calls, so the two implementations of BLINCS share no
-hashing code. `python3 reference/blake3.py` checks it against BLAKE3's official test vectors.
+It is independent of the library BLINCS-144's Rust code calls, so the two implementations share no
+hashing code. `python3 reference/blake3.py` checks it against BLAKE3's official test vectors (including
+XOF output extraction).
 
-It gives the three modes with 32-byte output: `hash`, `keyed_hash`, `derive_key`.
+It gives `hash`, `keyed_hash`, `keyed_hash_xof`, `keyed_words`, and `derive_key`.
 """
 
 IV = (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19)
@@ -12,12 +13,11 @@ CHUNK_LEN = 1024
 PERMUTATION = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
 
 
-def _compress_source():
-    """The compression function as straight-line Python: seven rounds of eight quarter-rounds, the message
-    words permuted between rounds. Written out once, at import, because a loop costs CPython several times
-    as much per call."""
+def _compress_source(full):
+    """The compression function as straight-line Python: seven rounds of eight quarter-rounds."""
+    name = "compress_full" if full else "compress"
     lines = [
-        "def compress(cv, m, counter, block_len, flags):",
+        f"def {name}(cv, m, counter, block_len, flags):",
         "    v0, v1, v2, v3, v4, v5, v6, v7 = cv",
         "    v8, v9, v10, v11 = 0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A",
         "    v12, v13, v14, v15 = counter & M, counter >> 32, block_len, flags",
@@ -38,15 +38,22 @@ def _compress_source():
                 f"    t = v{b} ^ v{c}; v{b} = (t >> 7 | t << 25) & M",
             ]
         order = [order[p] for p in PERMUTATION]
-    lines.append("    return (v0 ^ v8, v1 ^ v9, v2 ^ v10, v3 ^ v11, v4 ^ v12, v5 ^ v13, v6 ^ v14, v7 ^ v15)")
+    if full:
+        lines.append(
+            "    return ("
+            "v0 ^ v8, v1 ^ v9, v2 ^ v10, v3 ^ v11, v4 ^ v12, v5 ^ v13, v6 ^ v14, v7 ^ v15, "
+            "v8 ^ cv[0], v9 ^ cv[1], v10 ^ cv[2], v11 ^ cv[3], v12 ^ cv[4], v13 ^ cv[5], v14 ^ cv[6], v15 ^ cv[7])"
+        )
+    else:
+        lines.append("    return (v0 ^ v8, v1 ^ v9, v2 ^ v10, v3 ^ v11, v4 ^ v12, v5 ^ v13, v6 ^ v14, v7 ^ v15)")
     return "\n".join(lines)
 
 
 _namespace = {"M": 0xFFFFFFFF}
-exec(_compress_source(), _namespace)
+exec(_compress_source(False), _namespace)
+exec(_compress_source(True), _namespace)
 compress = _namespace["compress"]
-"""compress(cv, m, counter, block_len, flags): the first eight words of BLAKE3's compression function, which
-are all that 32-byte outputs need. `cv` is eight words, `m` sixteen."""
+compress_full = _namespace["compress_full"]
 
 
 def _words(block):
@@ -57,6 +64,20 @@ def _words(block):
 
 def _bytes(words):
     return b"".join(w.to_bytes(4, "little") for w in words)
+
+
+def _chunk_root_state(key, chunk, index, flags):
+    """Return (cv, block_words, block_len, flags) for the final root block of a chunk."""
+    cv = key
+    blocks = [chunk[i : i + 64] for i in range(0, len(chunk), 64)] or [b""]
+    for i, block in enumerate(blocks):
+        f = flags
+        if i == 0:
+            f |= CHUNK_START
+        if i == len(blocks) - 1:
+            return (cv, _words(block), len(block), f | CHUNK_END | ROOT)
+        cv = compress(cv, _words(block), index, len(block), f)
+    raise AssertionError("unreachable")
 
 
 def _chunk(key, chunk, index, flags, root):
@@ -73,11 +94,22 @@ def _chunk(key, chunk, index, flags, root):
     return cv
 
 
+def _subtree_root_state(key, data, first_chunk, flags):
+    """Return (cv, block_words, block_len, flags) for the root compression of `data`."""
+    if len(data) <= CHUNK_LEN:
+        return _chunk_root_state(key, data, first_chunk, flags)
+    left_chunks = 1
+    while left_chunks * 2 * CHUNK_LEN < len(data):
+        left_chunks *= 2
+    left = _subtree(key, data[: left_chunks * CHUNK_LEN], first_chunk, flags, False)
+    right = _subtree(key, data[left_chunks * CHUNK_LEN :], first_chunk + left_chunks, flags, False)
+    return (key, left + right, 64, flags | PARENT | ROOT)
+
+
 def _subtree(key, data, first_chunk, flags, root):
     """The chaining value of the subtree over `data`, whose first chunk has index `first_chunk`."""
     if len(data) <= CHUNK_LEN:
         return _chunk(key, data, first_chunk, flags, root)
-    # The left subtree takes the largest power of two of chunks that leaves at least one byte for the right.
     left_chunks = 1
     while left_chunks * 2 * CHUNK_LEN < len(data):
         left_chunks *= 2
@@ -88,6 +120,16 @@ def _subtree(key, data, first_chunk, flags, root):
 
 def _hash(key, data, flags):
     return _bytes(_subtree(key, bytes(data), 0, flags, True))
+
+
+def _hash_xof(key, data, flags, out_len):
+    cv, block_words, block_len, root_flags = _subtree_root_state(key, bytes(data), 0, flags)
+    out = bytearray()
+    ctr = 0
+    while len(out) < out_len:
+        out.extend(_bytes(compress_full(cv, block_words, ctr, block_len, root_flags)))
+        ctr += 1
+    return bytes(out[:out_len])
 
 
 def hash(data):
@@ -106,6 +148,11 @@ def key_words(key):
 
 def keyed_hash(key, data):
     return _hash(key_words(key), data, KEYED_HASH)
+
+
+def keyed_hash_xof(key, data, out_len):
+    """Standard BLAKE3 keyed XOF output of `out_len` bytes."""
+    return _hash_xof(key_words(key), data, KEYED_HASH, out_len)
 
 
 def keyed_words(key, data):
@@ -134,6 +181,9 @@ def _self_test(path):
             raise AssertionError(f"hash mismatch at len {case['input_len']}")
         if keyed_hash(key, data).hex() != case["keyed_hash"][:64]:
             raise AssertionError(f"keyed_hash mismatch at len {case['input_len']}")
+        xof_len = len(case["keyed_hash"]) // 2
+        if keyed_hash_xof(key, data, xof_len).hex() != case["keyed_hash"]:
+            raise AssertionError(f"keyed_hash_xof mismatch at len {case['input_len']}")
         if keyed_words(key_words(key), data).hex() != case["keyed_hash"][:64]:
             raise AssertionError(f"keyed_words mismatch at len {case['input_len']}")
         if derive_key(context, data).hex() != case["derive_key"][:64]:
@@ -150,4 +200,4 @@ if __name__ == "__main__":
     key = key_words(bytes(32))
     for i in range(20000):
         keyed_words(key, i.to_bytes(32, "little"))
-    print(f"BLAKE3 in Python: {cases} official test vectors pass in three modes; {(time.perf_counter() - start) / 20000 * 1e6:.1f} us per one-block keyed hash")
+    print(f"BLAKE3 in Python: {cases} official test vectors (including full XOF) pass; {(time.perf_counter() - start) / 20000 * 1e6:.1f} us per one-block keyed hash")

@@ -19,7 +19,7 @@ cast_possible_wrap = "deny"
 name = "signet"
 version = "0.1.0"
 edition = "2024"
-description = "Signet: Rust implementation of BLINCS (BLINCS-48-X), stateless hash-based post-quantum signatures on BLAKE3."
+description = "Signet (BLINCS-160-0x5A): Rust implementation of BLINCS-160-0x5A Hypercube HC16 (BLINCS-BLAKE3-q40-192-hc16-7-7-7-7-14, PID = 0x5A), stateless hash-based post-quantum signatures on BLAKE3."
 repository = "https://github.com/servil-software-factory/signet"
 license = "MIT OR Apache-2.0 OR TGPPL-1.0" # OR BOSL-1.0, see LICENSE-BOSL.txt
 readme = "README.md"
@@ -43,7 +43,7 @@ include = [
 ]
 
 [dependencies]
-blake3-servil-core = "=0.11.0"
+blake3-servil-core = "=0.15.0"
 constant_time_eq = { version = "=0.4.2", default-features = false }
 getrandom = "=0.4.3"
 
