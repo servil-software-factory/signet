@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const INT_CTX: Context<'static> = Context::new(b"signet integration test v1");
-const REF_CTX: Context<'static> = Context::new(b"BLINCS-48-X reference vector v1");
+const REF_CTX: Context<'static> = Context::new(b"BLINCS-BLAKE3-q40-128-hc16-f12-7-7-7-7-14 reference vector v1");
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("signet-int-{}-{tag}", std::process::id()));
@@ -79,7 +79,24 @@ fn public_api_round_trip_and_python_reference_cross_check() {
         assert!(bad_out.stderr.is_empty(), "python reference emitted stderr on tampered {name}: {}", String::from_utf8_lossy(&bad_out.stderr));
     }
 
-    // Two signatures of the same message have distinct salts (different draws).
+    // Raw 32-byte normative ctx32 round-trip across Rust, signet-verify, and Python.
+    let raw_c: [u8; 32] = core::array::from_fn(|i| u8::try_from(0x40 + i).unwrap());
+    let raw_ctx = Context::from_ctx32(&raw_c);
+    let raw_sig = publisher.imprint(&rng, raw_ctx, b"raw-ctx32-msg");
+    expected_publisher.verify(raw_ctx, b"raw-ctx32-msg", &raw_sig).unwrap();
+    let nostd_id = signet_verify::SignetId::from_bytes(expected_publisher.as_bytes());
+    nostd_id.verify(signet_verify::Context::from_ctx32(&raw_c), b"raw-ctx32-msg", signet_verify::ImprintRef::from_bytes(raw_sig.as_bytes())).unwrap();
+    let raw_msg_path = dir.join("raw.msg");
+    let raw_sig_path = dir.join("raw.sig");
+    fs::write(&raw_msg_path, b"raw-ctx32-msg").unwrap();
+    fs::write(&raw_sig_path, raw_sig.as_bytes()).unwrap();
+    let raw_out = Command::new("python3")
+        .args([py, "verify-ctx32", &vk_hex, &to_hex(&raw_c), raw_msg_path.to_str().unwrap(), raw_sig_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(raw_out.status.success(), "python verify-ctx32 failed: {}", String::from_utf8_lossy(&raw_out.stderr));
+
+    // Two signatures of the same message have distinct salts (different opt_rand draws).
     let s1 = publisher.imprint(&rng, INT_CTX, b"same message");
     let s2 = publisher
         .imprint_with(&rng, INT_CTX, |sink| {
@@ -88,7 +105,7 @@ fn public_api_round_trip_and_python_reference_cross_check() {
             Ok::<(), io::Error>(())
         })
         .unwrap();
-    assert_ne!(&s1.as_bytes()[..16], &s2.as_bytes()[..16]);
+    assert_ne!(&s1.as_bytes()[..32], &s2.as_bytes()[..32]);
     expected_publisher.verify(INT_CTX, b"same message", &s1).unwrap();
     expected_publisher.verify(INT_CTX, b"same message", &s2).unwrap();
 

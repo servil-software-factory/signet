@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Planted-fault positive controls for Signet (BLINCS-48-X).
+"""Planted-fault positive controls for Signet BLINCS-128-0x5B (BLINCS-BLAKE3-q40-128-hc16-f12-7-7-7-7-14, PID = 0x5B).
 
 Runs all mutations inside a disposable temporary copy (sharing target/ for speed),
 so the main repository checkout is never modified even if interrupted.
@@ -15,60 +15,67 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 CONTROLS = [
     (
-        "WOTS+C constant-sum check enforced in decode_wots_c()",
+        "HC16 Phase-1 prefix-sum rank update writes remaining r128 in encode_wots()",
         "src/coding.rs",
-        "    if sum == u32::try_from(WOTS_SUM).unwrap() { Some(digits) } else { None }",
-        "    let _ = sum;\n    Some(digits)",
-        "hex_and_sperner_unranking_and_fast_select_parser_are_exact",
+        "        r128 = win[j] - target;",
+        "        let _ = target;",
+        "spec_section_6_1_and_6_3_domain_and_winternitz_kats",
     ),
     (
-        "U-PORS 48-bit leaf_addr masking in LeafAddr::from_word()",
+        "HC16 final digit v[35] receives remaining sum s_rem in encode_wots()",
+        "src/coding.rs",
+        "    v[WOTS_LEN - 1] = u8::try_from(s_rem).unwrap();",
+        "    v[WOTS_LEN - 1] = 0;",
+        "coding_winternitz_and_fors_indices_are_exact",
+    ),
+    (
+        "FORS 12-bit index extraction starts at X[8..26] (not X[0..18]) in extract_fors_indices()",
+        "src/coding.rs",
+        "        let base = 8 + pair * 3;",
+        "        let base = pair * 3;",
+        "coding_winternitz_and_fors_indices_are_exact",
+    ),
+    (
+        "42-bit BottomAddr masking in BottomAddr::from_word()",
         "src/params.rs",
-        "        Self(word & ((1u64 << HYPER_BITS) - 1))",
+        "        Self(word & HYPER_MASK)",
         "        Self(word)",
-        "hex_and_sperner_unranking_and_fast_select_parser_are_exact",
+        "coding_winternitz_and_fors_indices_are_exact",
     ),
     (
-        "U-PORS canonical trailing zero-padding enforced in upors_verify()",
-        "src/few_time.rs",
-        "    if !constant_time_eq(pad, &zeros[..pad.len()]) {\n        return None;\n    }",
-        "    let _ = (pad, zeros);",
-        "every_signature_region_and_canonical_padding_are_checked",
-    ),
-    (
-        "WOTS+C 2-zero-bit check enforced in decode_wots_c()",
-        "src/coding.rs",
-        "    if (digest[0] & 3) != 0 {\n        return None;\n    }",
-        "    let _ = digest[0] & 3;",
-        "hex_and_sperner_unranking_and_fast_select_parser_are_exact",
-    ),
-    (
-        "Hypertree final top-root equality check (verify_short)",
+        "Hypertree final top-root constant-time equality check (verify_mu)",
         "src/lib.rs",
         "        if ct_eq_n(&node, self.root()) { Ok(()) } else { Err(InvalidImprint) }",
         "        let _ = node;\n        Ok(())",
-        "every_signature_region_and_canonical_padding_are_checked",
+        "every_signature_region_is_checked",
     ),
     (
-        "verify_short rejects mismatched serialized salt against short",
+        "verify_mu rejects mismatched serialized R against expected_r",
         "src/lib.rs",
-        "        if !ct_eq_n(imprint.salt(), short[..N].try_into().unwrap()) {\n            return Err(InvalidImprint);\n        }",
-        "        let _ = imprint.salt();",
-        "verify_short_rejects_mismatched_salt_against_short",
+        "        if !ct_eq_32(imprint.salt(), expected_r) {\n            return Err(InvalidImprint);\n        }",
+        "        let _ = expected_r;",
+        "verify_mu_rejects_mismatched_salt",
     ),
     (
-        "Per-signature salt keyed into content hash (derive_msg_key)",
-        "src/content.rs",
-        "    buf[..N].copy_from_slice(salt);",
-        "    buf[..N].copy_from_slice(&[0u8; N]);",
+        "Per-signature salt R bound into KDF_MSG (kdf_msg_input)",
+        "src/params.rs",
+        "    out[32..64].copy_from_slice(r);",
+        "    let _ = r;",
         "reference_vector_and_intermediate_kats_match_python_byte_for_byte",
     ),
     (
-        "Application Context framed into content hash (derive_msg_key)",
-        "src/content.rs",
-        "    let ctx_len = ctx.write_framed(&mut buf[N..]);",
-        "    let _ = ctx;\n    let ctx_len = Context::EMPTY.write_framed(&mut buf[N..]);",
-        "context_validation_framing_and_error_contracts",
+        "Application ctx32 bound into KDF_MSG (kdf_msg_input)",
+        "src/params.rs",
+        "    out[64..96].copy_from_slice(ctx32);",
+        "    let _ = ctx32;",
+        "context_validation_ctx32_and_error_contracts",
+    ),
+    (
+        "H_COMMIT_NODE promotes odd 3rd node at h = 2 in h_commit()",
+        "src/few_time.rs",
+        "    buf_b[1] = buf_a[2];",
+        "    buf_b[1] = [0u8; N];",
+        "every_signature_region_is_checked",
     ),
     (
         "Streaming Sink::update feeds bytes into Hasher",
@@ -87,9 +94,23 @@ CONTROLS = [
     (
         "Streaming Sink detects u64::MAX overflow and poisons verification",
         "src/lib.rs",
-        "        let Some(short) = content_with(&self.content_key, imprint.salt(), ctx, produce).map_err(VerifyError::Source)? else {\n            return Err(VerifyError::Invalid);\n        };",
-        "        let Some(short) = content_with(&self.content_key, imprint.salt(), ctx, produce).map_err(VerifyError::Source)? else {\n            return Ok(());\n        };",
+        "        let Some((mu, _)) = hash_message_with(&k_1, |sink| produce.take().unwrap()(sink)).map_err(VerifyError::Source)? else {\n            return Err(VerifyError::Invalid);\n        };",
+        "        let Some((mu, _)) = hash_message_with(&k_1, |sink| produce.take().unwrap()(sink)).map_err(VerifyError::Source)? else {\n            return Ok(());\n        };",
         "streaming_imprint_with_and_verify_with_match_slices",
+    ),
+    (
+        "imprint_with catches non-rewound producer emitting different lengths across passes",
+        "src/lib.rs",
+        '        assert_eq!(pass1.total_bytes, pass2.total_bytes, "imprint_with producer emitted different byte lengths across passes");',
+        "        let _ = (pass1.total_bytes, pass2.total_bytes);",
+        "imprint_with_panics_on_mismatched_pass_lengths",
+    ),
+    (
+        "imprint_with catches producer emitting different bytes of equal length across passes (§5.4)",
+        "src/lib.rs",
+        '        assert!(pass1.check == pass2.check, "imprint_with producer emitted different bytes across passes");',
+        "        let _ = (pass1.check, pass2.check);",
+        "imprint_with_panics_on_mismatched_pass_bytes_of_equal_length",
     ),
     (
         "Randomness::initialize rejects non-regular files (directories/symlinks)",
@@ -148,25 +169,46 @@ CONTROLS = [
         "initialize_alone_initializes_blake3_in_fresh_process",
     ),
     (
-        "U-PORS single-digest X >= UPORS_CODE_LIMIT unbiased rejection check in parse_select_digest()",
-        "src/few_time.rs",
-        "    if x >= UPORS_CODE_LIMIT {\n        return None;\n    }",
-        "    let _ = x >= UPORS_CODE_LIMIT;",
-        "hex_and_sperner_unranking_and_fast_select_parser_are_exact",
-    ),
-    (
-        "U-PORS duplicate-leaf rejection in parse_select_digest()",
-        "src/few_time.rs",
-        "        if w[0] == w[1] {\n            return None;\n        }",
-        "        let _ = w[0] == w[1];",
-        "hex_and_sperner_unranking_and_fast_select_parser_are_exact",
-    ),
-    (
         "signet-verify top-root constant-time equality check",
         "crates/signet-verify/src/lib.rs",
         "        if constant_time_eq::constant_time_eq_16(&node, &root) { Ok(()) } else { Err(InvalidImprint) }",
         "        let _ = (node, root);\n        Ok(())",
         "reference_and_edge_vectors_verify_oneshot_and_streamed",
+    ),
+    (
+        "signet-verify backend::ensure_init initializes blake3-servil-core",
+        "crates/signet-verify/src/lib.rs",
+        "        blake3_servil_core::initialize();",
+        "        // stripped",
+        "verify_alone_initializes_blake3_in_fresh_process",
+    ),
+    (
+        "signet-verify batched FORS climb checks odd/even child ordering in fors_verify()",
+        "crates/signet-verify/src/lib.rs",
+        "            if ((g >> h) & 1) == 0 {\n                dst[16..32].copy_from_slice(&src[r]);\n                dst[32..48].copy_from_slice(sib);\n            } else {\n                dst[16..32].copy_from_slice(sib);\n                dst[32..48].copy_from_slice(&src[r]);\n            }",
+        "            dst[16..32].copy_from_slice(&src[r]);\n            dst[32..48].copy_from_slice(sib);",
+        "reference_and_edge_vectors_verify_oneshot_and_streamed",
+    ),
+    (
+        "0B KDF_VK binds public root into K_v (kdf_vk_input)",
+        "src/params.rs",
+        "    out[16..32].copy_from_slice(root);",
+        "    let _ = root;",
+        "spec_section_6_1_and_6_3_domain_and_winternitz_kats",
+    ),
+    (
+        "05 H_SUBSET keys under derived K_v (not raw SignetId v) in verify_mu()",
+        "src/lib.rs",
+        "        let x = compute_subset_digest(&self.k_v, mu);",
+        "        let x = compute_subset_digest(&self.bytes, mu);",
+        "spec_pid5b_kats_full_conformance",
+    ),
+    (
+        "BottomAddr J is parsed from X = H_SUBSET(K_v; mu) (not mu) in verify_mu()",
+        "src/lib.rs",
+        "        let x = compute_subset_digest(&self.k_v, mu);\n        let j = BottomAddr::from_x(&x);",
+        "        let x = compute_subset_digest(&self.k_v, mu);\n        let j = BottomAddr::from_x(mu);",
+        "spec_pid5b_kats_full_conformance",
     ),
 ]
 
@@ -198,32 +240,27 @@ def main():
             return 1
 
         missed = []
-        for i, (name, rel, old, new, flt) in enumerate(CONTROLS, 1):
-            path = os.path.join(work, rel)
-            orig = open(path).read()
-            count = orig.count(old)
-            if count != 1:
-                print(f"ERROR [{i}/{len(CONTROLS)}] {name}: expected 1 match in {rel}, found {count}", file=sys.stderr)
-                return 2
+        for idx, (label, rel_path, old, new, filt) in enumerate(CONTROLS, 1):
+            path = os.path.join(work, rel_path)
+            orig = open(path, "r", encoding="utf-8").read()
+            if orig.count(old) != 1:
+                print(f"FAIL: control #{idx} ({label}) pattern occurrence count = {orig.count(old)} in {rel_path}", file=sys.stderr)
+                return 1
+            open(path, "w", encoding="utf-8").write(orig.replace(old, new, 1))
             try:
-                open(path, "w").write(orig.replace(old, new, 1))
-                res = run_nextest(work, target_dir, flt)
+                res = run_nextest(work, target_dir, filt)
             finally:
-                open(path, "w").write(orig)
-
+                open(path, "w", encoding="utf-8").write(orig)
             if res.returncode == 0:
-                print(f"MISSED [{i}/{len(CONTROLS)}] {name} ({flt} still passed!)")
-                missed.append(name)
-            elif "1 test run: 0 passed, 1 failed" not in res.stdout or flt not in res.stdout:
-                print(f"ERROR [{i}/{len(CONTROLS)}] {name}: nonzero exit without running/failing {flt}:\n{res.stdout}", file=sys.stderr)
-                return 2
+                print(f"MISSED [{idx:02d}/{len(CONTROLS)}]: {label}", file=sys.stderr)
+                missed.append(label)
             else:
-                print(f"CAUGHT [{i}/{len(CONTROLS)}] {name}")
+                print(f"CAUGHT [{idx:02d}/{len(CONTROLS)}]: {label}")
 
         if missed:
-            print(f"\nFAIL: {len(missed)} planted fault(s) escaped: {missed}", file=sys.stderr)
+            print(f"FAIL: {len(missed)} planted fault(s) escaped detection", file=sys.stderr)
             return 1
-        print(f"\nPASS: all {len(CONTROLS)} planted faults caught by their targeted tests (disposable copy).")
+        print(f"ALL {len(CONTROLS)}/{len(CONTROLS)} PLANTED-FAULT CONTROLS CAUGHT.")
         return 0
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)

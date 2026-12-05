@@ -4,18 +4,13 @@
 #![no_std]
 
 use core::panic::PanicInfo;
-use signet_verify::{Context, IMPRINT_LEN, ImprintRef, MAX_CONTEXT_LEN, SIGNET_ID_LEN, SignetId};
+use core::sync::atomic::{AtomicU8, Ordering};
+use signet_verify::{CTX32_LEN, Context, IMPRINT_LEN, ImprintRef, MAX_CONTEXT_LEN, SIGNET_ID_LEN, SignetId};
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     core::arch::wasm32::unreachable()
 }
-
-// Fixed static scratch buffers in WASM linear memory (no heap allocator!).
-// Single-threaded freestanding WASM exports access them via safe atomic-free slices?
-// Wait: `#![forbid(unsafe_code)]` forbids `static mut`, so we can pass bytes via safe `Sync`
-// `core::sync::atomic::AtomicU8` arrays! ZERO `unsafe` even in the WASM harness!!
-use core::sync::atomic::{AtomicU8, Ordering};
 
 const MAX_MSG_LEN: usize = 20_480;
 
@@ -53,8 +48,9 @@ pub extern "C" fn set_msg_byte(idx: usize, val: u8) {
 }
 
 /// Return codes: 0 = Ok, 1 = InvalidImprint, 2 = ContextTooLong, 3 = MsgTooBigForHarness.
+/// When `raw_ctx32 != 0`, `CTX_BUF[..32]` is passed via `Context::from_ctx32`.
 #[unsafe(no_mangle)]
-pub extern "C" fn verify_both(ctx_len: usize, msg_len: usize, chunk_size: usize) -> u32 {
+pub extern "C" fn verify_both(ctx_len: usize, msg_len: usize, chunk_size: usize, raw_ctx32: u32) -> u32 {
     if msg_len > MAX_MSG_LEN || ctx_len > CTX_BUF.len() {
         return 3;
     }
@@ -75,9 +71,20 @@ pub extern "C" fn verify_both(ctx_len: usize, msg_len: usize, chunk_size: usize)
         msg_bytes[i] = MSG_BUF[i].load(Ordering::Relaxed);
     }
 
-    let Ok(ctx) = Context::try_new(&ctx_bytes[..ctx_len]) else {
-        return 2;
+    let raw_arr: [u8; CTX32_LEN];
+    let ctx = if raw_ctx32 != 0 {
+        if ctx_len != CTX32_LEN {
+            return 2;
+        }
+        raw_arr = ctx_bytes[..CTX32_LEN].try_into().unwrap();
+        Context::from_ctx32(&raw_arr)
+    } else {
+        let Ok(c) = Context::try_new(&ctx_bytes[..ctx_len]) else {
+            return 2;
+        };
+        c
     };
+
     let id = SignetId::from_bytes(&id_bytes);
     let sig = ImprintRef::from_bytes(&sig_bytes);
 
